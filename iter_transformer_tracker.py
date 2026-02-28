@@ -246,9 +246,11 @@ class RefineNet(nn.Module):
         # y₀, z₀, ty, tz: 直接加
         new_lin = theta_k[:, :4] + delta[:, :4]           # (B, 4)
 
-        # qop: 在 log 空间加，严格正，无截断偏差
+        # qop: 在 log 空间加，严格正
+        # p ∈ [0.1, 2] GeV → qop ∈ [0.5, 10] GeV⁻¹ → log(qop) ∈ [-0.69, 2.30]
+        # clamp(-1.0, 2.5)：加少量余量，物理范围外的修正被截断
         log_qop = torch.log(theta_k[:, 4].clamp(min=1e-9))
-        new_qop = torch.exp(log_qop + delta[:, 4])        # (B,)
+        new_qop = torch.exp((log_qop + delta[:, 4]).clamp(-1.0, 2.5))  # (B,)
 
         return torch.cat([new_lin, new_qop.unsqueeze(1)], dim=1)
 
@@ -670,6 +672,10 @@ def main():
         hist      = {'train': [], 'val': []}
         best_val  = float('inf')
         ckpt_path = os.path.join(args.out_dir, 'best.pt')
+        bad_epochs = 0          # 连续退化 epoch 计数
+        ES_PATIENCE = 15        # 连续退化超过此值则停止（原30）
+        ES_RATIO    = 100.0     # val 比 best 差此倍数时计为退化（原5，改大以只拦截爆炸）
+        EXPLOSION   = 1000.0    # val 比 best 差此倍数时立即停止（单epoch爆炸）
 
         print('\n' + '='*60)
         print(f'Training — IterativeTracker  K={args.K}')
@@ -700,7 +706,39 @@ def main():
 
             if va < best_val:
                 best_val = va
+                bad_epochs = 0
                 torch.save(model.state_dict(), ckpt_path)
+            else:
+                # 检测退化
+                if best_val < float('inf') and va > best_val * ES_RATIO:
+                    bad_epochs += 1
+                else:
+                    bad_epochs = max(0, bad_epochs - 1)
+
+            # NaN 检测：立即停止并回滚
+            if math.isnan(tr) or math.isnan(va):
+                print(f'\n[NaN at epoch {ep}] Rolling back to best={best_val:.6f}')
+                model.load_state_dict(
+                    torch.load(ckpt_path, map_location=dev, weights_only=True))
+                break
+
+            # 单 epoch 爆炸检测：立即回滚并降 lr 重试
+            if best_val < float('inf') and va > best_val * EXPLOSION:
+                print(f'\n[Explosion at epoch {ep}]'
+                      f' va={va:.6f} >> best={best_val:.6f}  Rolling back.')
+                model.load_state_dict(
+                    torch.load(ckpt_path, map_location=dev, weights_only=True))
+                # 强制降 lr
+                for pg in opt.param_groups:
+                    pg['lr'] = max(pg['lr'] * 0.5, args.min_lr)
+                bad_epochs = 0
+                print(f'  lr reduced to {opt.param_groups[0]["lr"]:.1e}')
+
+            # Early stopping
+            if bad_epochs >= ES_PATIENCE:
+                print(f'\n[Early stopping at epoch {ep}]'
+                      f' val={va:.6f} >> best={best_val:.6f}')
+                break
 
             if ep % 10 == 0 or ep == 1:
                 lr_cur = opt.param_groups[0]['lr']
